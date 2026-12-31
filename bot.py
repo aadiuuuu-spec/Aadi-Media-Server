@@ -44,6 +44,7 @@ PORT = int(os.environ.get("PORT", config.get("JELLYFIN_PORT", 8096)))
 S3_URL = str(os.environ.get("S3_GATEWAY_URL", config.get("S3_GATEWAY_URL", "https://s3.justsawyou.cyou"))).rstrip("/")
 if "127.0.0.1" in S3_URL or "localhost" in S3_URL:
     S3_URL = "https://s3.justsawyou.cyou"
+MOVIES_BUCKET = str(os.environ.get("S3_BUCKET", config.get("S3_BUCKET", "movies"))).strip() or "movies"
 
 CLOUDFLARE_TOKEN = str(os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", config.get("CLOUDFLARE_TUNNEL_TOKEN", "")))
 
@@ -916,7 +917,8 @@ HTML_PAGE = """<!DOCTYPE html>
         countEl.innerText = catalog.length;
 
         if (catalog.length === 0) {
-          grid.innerHTML = `<div style="padding: 40px; color: var(--muted); grid-column: 1 / -1; text-align: center;">No movies found in S3 bucket. Upload via /manage portal!</div>`;
+          const message = data.error || `S3 bucket "${data.bucket || "movies"}" is reachable, but no supported movie files were found. Upload MP4, MKV, WEBM, MOV or AVI files through the /manage portal.`;
+          grid.innerHTML = `<div style="padding: 40px; color: var(--muted); grid-column: 1 / -1; text-align: center;">${message}</div>`;
           return;
         }
 
@@ -1412,38 +1414,83 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 async def handle_api_videos(request: web.Request) -> web.Response:
-    bucket = request.query.get("bucket", "movies")
-    s3_list_url = f"{S3_URL}/{bucket}?list-type=2"
-
+    bucket = request.query.get("bucket") or MOVIES_BUCKET
+    encoded_bucket = urllib.parse.quote(bucket, safe="")
+    s3_list_url = f"{S3_URL}/{encoded_bucket}?list-type=2"
     videos = []
+
     try:
         import aiohttp
+        import xml.etree.ElementTree as ET
+
         async with aiohttp.ClientSession() as session:
-            async with session.get(s3_list_url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status == 200:
-                    text = await resp.text()
-                    import xml.etree.ElementTree as ET
-                    tree = ET.fromstring(text)
-                    ns = {"s3": tree.tag.split("}")[0].strip("{")} if "}" in tree.tag else {}
-                    contents = tree.findall(".//s3:Contents", ns) if ns else tree.findall(".//Contents")
-                    for c in contents:
-                        k_el = c.find("s3:Key", ns) if ns else c.find("Key")
-                        s_el = c.find("s3:Size", ns) if ns else c.find("Size")
-                        if k_el is not None and k_el.text:
-                            key = k_el.text
-                            if any(key.lower().endswith(ext) for ext in [".mp4", ".mkv", ".webm", ".mov", ".avi"]):
-                                size = int(s_el.text) if (s_el is not None and s_el.text.isdigit()) else 0
-                                safe_key = urllib.parse.quote(key, safe="/-_.~")
-                                videos.append({
-                                    "key": key,
-                                    "size": size,
-                                    "url": f"{S3_URL}/{bucket}/{safe_key}"
-                                })
+            async with session.get(
+                s3_list_url,
+                timeout=aiohttp.ClientTimeout(total=15),
+                headers={"Accept": "application/xml"}
+            ) as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    error_code = "unknown"
+                    error_message = "S3 gateway rejected the bucket listing request"
+                    try:
+                        error_root = ET.fromstring(body)
+                        code_el = error_root.find(".//Code")
+                        message_el = error_root.find(".//Message")
+                        if code_el is not None and code_el.text:
+                            error_code = code_el.text[:80]
+                        if message_el is not None and message_el.text:
+                            error_message = message_el.text[:200]
+                    except ET.ParseError:
+                        pass
+                    logger.error(
+                        "S3 listing failed: bucket=%s status=%s code=%s message=%s",
+                        bucket, resp.status, error_code, error_message
+                    )
+                    return web.json_response({
+                        "bucket": bucket,
+                        "videos": [],
+                        "error": f"S3 listing failed (HTTP {resp.status}, {error_code}). Check bucket access and gateway configuration."
+                    })
+
+                tree = ET.fromstring(body)
+                ns = {"s3": tree.tag.split("}")[0].strip("{")} if "}" in tree.tag else {}
+                contents = tree.findall(".//s3:Contents", ns) if ns else tree.findall(".//Contents")
+                for item in contents:
+                    key_el = item.find("s3:Key", ns) if ns else item.find("Key")
+                    size_el = item.find("s3:Size", ns) if ns else item.find("Size")
+                    if key_el is None or not key_el.text:
+                        continue
+                    key = key_el.text
+                    if any(key.lower().endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".mov", ".avi")):
+                        size = int(size_el.text) if size_el is not None and (size_el.text or "").isdigit() else 0
+                        safe_key = urllib.parse.quote(key, safe="/-_.~")
+                        videos.append({
+                            "key": key,
+                            "size": size,
+                            "url": f"{S3_URL}/{encoded_bucket}/{safe_key}"
+                        })
+
+                logger.info(
+                    "S3 listing completed: bucket=%s objects=%d supported_videos=%d",
+                    bucket, len(contents), len(videos)
+                )
+    except ET.ParseError:
+        logger.exception("S3 listing returned invalid XML for bucket=%s", bucket)
+        return web.json_response({
+            "bucket": bucket,
+            "videos": [],
+            "error": "S3 gateway returned an invalid listing response. Check the gateway configuration."
+        })
     except Exception as e:
-        logger.error("Failed to fetch S3 library: %s", e)
+        logger.error("S3 listing request failed: bucket=%s error_type=%s", bucket, type(e).__name__)
+        return web.json_response({
+            "bucket": bucket,
+            "videos": [],
+            "error": f"S3 listing request failed ({type(e).__name__}). Check gateway connectivity."
+        })
 
     return web.json_response({"bucket": bucket, "videos": videos})
-
 async def handle_health(request: web.Request) -> web.Response:
     return web.Response(text="OK", status=200)
 
